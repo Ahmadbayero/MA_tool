@@ -1,4 +1,4 @@
-"""Dependency-free, single-destination forex SMA crossover Telegram alerts."""
+"""Dependency-free, single-destination moving-average crossover Telegram alerts."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 LOG = logging.getLogger("forex_alert")
@@ -21,6 +21,7 @@ API_BASE = "https://api-fxpractice.oanda.com"
 TELEGRAM_BASE = "https://api.telegram.org"
 GRANULARITY_MINUTES = {"M1": 1, "M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}
 PAIR_RE = re.compile(r"^[A-Z]{3}_[A-Z]{3}$")
+SYMBOL_RE = re.compile(r"^(?:[A-Z0-9][A-Z0-9.=-]{0,29}|\^[A-Z0-9][A-Z0-9.=-]{0,28}|[A-Z]{3}_[A-Z]{3})$")
 
 # Data providers: OANDA (official practice API), YAHOO (public chart endpoint),
 # and BIQUOTE (public forex OHLC endpoint; no key or registration).
@@ -32,6 +33,22 @@ YAHOO_HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.
 BIQUOTE_INTERVALS = {"M1": "1m", "M5": "5m", "M15": "15m", "M30": "30m", "H1": "1h", "H4": "4h"}
 BIQUOTE_MAX_BARS = 1000
 BIQUOTE_MAX_SLOW = BIQUOTE_MAX_BARS - 2
+BIQUOTE_ALIASES = {"^GSPC": "US500", "BTC-USD": "BTCUSD"}
+
+
+def normalize_symbol(raw: str) -> str:
+    symbol = raw.strip().upper()
+    if re.fullmatch(r"[A-Z]{3}/[A-Z]{3}", symbol):
+        symbol = symbol.replace("/", "_")
+    if not SYMBOL_RE.fullmatch(symbol):
+        raise ValueError("Symbol must look like EUR_USD, EUR/USD, AAPL, ^GSPC or BTC-USD")
+    return symbol
+
+
+def validate_symbol_for(provider: str, symbol: str, granularity: str) -> str:
+    symbol = normalize_symbol(symbol)
+    validate_granularity_for(provider if provider == "BIQUOTE" or PAIR_RE.fullmatch(symbol) else "YAHOO", granularity)
+    return symbol
 
 
 def validate_periods_for(provider: str, slow: int) -> None:
@@ -81,11 +98,8 @@ class Settings:
         missing = [key for key in required if not os.getenv(key)]
         if missing:
             raise ValueError("Missing environment variables: " + ", ".join(missing))
-        pair = os.getenv("PAIR", "EUR_USD").upper().replace("/", "_")
         granularity = os.getenv("GRANULARITY", "M5").upper()
-        if not PAIR_RE.fullmatch(pair):
-            raise ValueError("PAIR must look like EUR_USD")
-        validate_granularity_for(provider, granularity)
+        pair = validate_symbol_for(provider, os.getenv("PAIR", "EUR_USD"), granularity)
         try:
             fast = int(os.getenv("FAST_PERIOD", "9"))
             slow = int(os.getenv("SLOW_PERIOD", "21"))
@@ -152,10 +166,11 @@ def parse_time(value: str) -> datetime:
 def fetch_candles(settings, now: datetime | None = None, count: int | None = None) -> list[dict]:
     """Fetch closed candles via the settings' provider; all return the same shape."""
     provider = getattr(settings, "provider", "OANDA")
-    if provider == "YAHOO":
-        candles = fetch_candles_yahoo(settings.pair, settings.granularity, now=now)
-    elif provider == "BIQUOTE":
+    validate_symbol_for(provider, settings.pair, settings.granularity)
+    if provider == "BIQUOTE":
         candles = fetch_candles_biquote(settings, now=now, count=count)
+    elif provider == "YAHOO" or not PAIR_RE.fullmatch(settings.pair):
+        candles = fetch_candles_yahoo(settings.pair, settings.granularity, now=now)
     else:
         candles = fetch_candles_oanda(settings, now=now, count=count)
     return candles if count is None else candles[-count:]
@@ -166,14 +181,14 @@ def fetch_candles_biquote(settings, now: datetime | None = None,
     limit = count if count is not None else settings.slow + 2
     if not 1 <= limit <= BIQUOTE_MAX_BARS:
         raise ValueError(f"PROVIDER=BIQUOTE supports at most {BIQUOTE_MAX_BARS} candles per request")
-    symbol = settings.pair.replace("_", "")
+    symbol = BIQUOTE_ALIASES.get(settings.pair, settings.pair.replace("_", ""))
     query = urlencode({"interval": BIQUOTE_INTERVALS[settings.granularity], "limit": limit})
-    data = request_json(f"https://biquote.io/api/{symbol}/ohlc?{query}")
+    data = request_json(f"https://biquote.io/api/{quote(symbol, safe='')}/ohlc?{query}")
     bars = data.get("bars")
     if not isinstance(bars, list):
         raise RuntimeError("BiQuote response did not contain bars")
     if not bars:
-        raise RuntimeError(f"BiQuote returned no candles for {settings.pair}; check the pair symbol")
+        raise RuntimeError(f"BiQuote returned no candles for {settings.pair} ({symbol}); check BiQuote's symbol catalog")
     now = now or datetime.now(timezone.utc)
     duration = timedelta(minutes=GRANULARITY_MINUTES[settings.granularity])
     complete = []
@@ -190,9 +205,10 @@ def fetch_candles_biquote(settings, now: datetime | None = None,
 def fetch_candles_yahoo(pair: str, granularity: str, now: datetime | None = None) -> list[dict]:
     if granularity not in YAHOO_INTERVALS:
         raise ValueError(f"PROVIDER=YAHOO supports only {', '.join(YAHOO_GRANULARITIES)}")
-    symbol = pair.replace("_", "") + "=X"
+    pair = normalize_symbol(pair)
+    symbol = pair.replace("_", "") + "=X" if PAIR_RE.fullmatch(pair) else pair
     query = urlencode({"interval": YAHOO_INTERVALS[granularity], "range": YAHOO_RANGES[granularity]})
-    data = request_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?{query}",
+    data = request_json(f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol, safe='=')}?{query}",
                         headers=YAHOO_HEADERS)
     chart = data.get("chart") or {}
     if chart.get("error"):
@@ -342,7 +358,7 @@ def check_once(settings: Settings, *, dry_run: bool = False) -> str:
         text = (f"{direction} SMA crossover: {settings.pair.replace('_', '/')} ({settings.granularity})\n"
                 f"SMA {settings.fast} crossed {'above' if direction == 'BULLISH' else 'below'} SMA {settings.slow}\n"
                 f"Candle closed: {close_time:%Y-%m-%d %H:%M} UTC\n"
-                f"Mid close: {newest['mid']['c']}\nSignal only — not financial advice.")
+                f"Close: {newest['mid']['c']}\nSignal only — not financial advice.")
         if dry_run:
             return "DRY RUN — would send:\n" + text
         send_telegram(settings, text)

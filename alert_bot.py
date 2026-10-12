@@ -2,7 +2,7 @@
 
 One always-on process serves everyone: people press /start in Telegram, and the
 bot stores only their chat ID and alert settings in a local JSON file. It
-long-polls Telegram for commands and periodically scans forex candles,
+long-polls Telegram for commands and periodically scans market candles,
 sending each subscriber alerts for that subscriber's own settings.
 """
 
@@ -26,19 +26,19 @@ LOG = logging.getLogger("alert_bot")
 MAX_SLOW_PERIOD = 4998  # OANDA returns at most 5000 candles per request
 MAX_REPLAY_CANDLES = 1000
 MAX_REPLAY_EVENTS = 20
-MAX_PAIRS = 4
+MAX_PAIRS = 6
 
 HELP_TEXT = (
     "Commands:\n"
     "/start [code] - subscribe to crossover alerts\n"
     "/stop - unsubscribe\n"
     "/status - show your alert settings\n"
-    "/pair EUR_USD - change the primary pair\n"
-    "/addpair BTC_USD - add a pair (up to 4 total)\n"
-    "/removepair BTC_USD - remove a pair\n"
+    "/pair AAPL - change the primary symbol\n"
+    "/addpair ^GSPC - add a symbol (up to 6 total)\n"
+    "/removepair ^GSPC - remove a symbol\n"
     "/timeframe M15 - change the candle timeframe\n"
     "/periods 9 21 - change fast/slow periods\n"
-    "/ma EMA - choose SMA or EMA for all pairs\n"
+    "/ma EMA - choose SMA or EMA for all symbols\n"
     "/replay 100 - show historical crossovers for your settings (up to 1000 candles)\n"
     "Alerts are signals only, not financial advice."
 )
@@ -50,10 +50,7 @@ def checkpoint_key(pair: str, granularity: str, fast: int, slow: int,
 
 
 def normalize_pair(raw: str) -> str:
-    pair = raw.strip().upper().replace("/", "_")
-    if not core.PAIR_RE.fullmatch(pair):
-        raise ValueError("Pair must look like EUR_USD or EUR/USD")
-    return pair
+    return core.normalize_symbol(raw)
 
 
 def normalize_granularity(raw: str) -> str:
@@ -80,7 +77,7 @@ def subscribed_pairs(settings: dict) -> list[str]:
 def describe(settings: dict) -> str:
     pairs = ", ".join(pair.replace("_", "/") for pair in subscribed_pairs(settings))
     ma_type = settings.get("ma_type", "SMA")
-    return (f"Pairs: {pairs}\n"
+    return (f"Symbols: {pairs}\n"
             f"Timeframe: {settings['granularity']}\n"
             f"Moving averages: {ma_type} {settings['fast']} / {ma_type} {settings['slow']}")
 
@@ -94,7 +91,7 @@ def format_alert(pair: str, granularity: str, fast: int, slow: int, direction: s
             f"{pair.replace('_', '/')} ({granularity})\n"
             f"{ma_type} {fast} crossed {word} {ma_type} {slow}\n"
             f"Candle closed: {close_time:%Y-%m-%d %H:%M} UTC\n"
-            f"Mid close: {newest['mid']['c']}\n"
+            f"Close: {newest['mid']['c']}\n"
             "Signal only — not financial advice.")
 
 
@@ -152,15 +149,16 @@ class BotConfig:
         core.validate_periods_for(provider, default_slow)
         if not 10 <= poll_seconds <= 3600:
             raise ValueError("POLL_SECONDS must be between 10 and 3600")
+        granularity = core.validate_granularity_for(provider, os.getenv("GRANULARITY", "M5").upper())
+        default_pair = core.validate_symbol_for(provider, os.getenv("PAIR", "EUR_USD"), granularity)
         return cls(
             oanda_token=os.environ.get("OANDA_TOKEN", ""),
             oanda_account_id=os.environ.get("OANDA_ACCOUNT_ID", ""),
             telegram_token=os.environ["TELEGRAM_BOT_TOKEN"],
             access_code=os.getenv("TELEGRAM_ACCESS_CODE", ""),
             max_subscribers=max_subscribers,
-            default_pair=normalize_pair(os.getenv("PAIR", "EUR_USD")),
-            default_granularity=core.validate_granularity_for(
-                provider, os.getenv("GRANULARITY", "M5").upper()),
+            default_pair=default_pair,
+            default_granularity=granularity,
             default_fast=default_fast,
             default_slow=default_slow,
             poll_seconds=poll_seconds,
@@ -193,9 +191,9 @@ class Subscribers:
                 if field not in settings:
                     raise ValueError(f"Subscriber {chat_id} is missing {field}")
             extras = settings.get("extra_pairs", [])
-            if (not isinstance(settings["pair"], str) or not core.PAIR_RE.fullmatch(settings["pair"])
+            if (not isinstance(settings["pair"], str) or not core.SYMBOL_RE.fullmatch(settings["pair"])
                     or not isinstance(extras, list) or len(extras) >= MAX_PAIRS
-                    or any(not isinstance(pair, str) or not core.PAIR_RE.fullmatch(pair) for pair in extras)
+                    or any(not isinstance(pair, str) or not core.SYMBOL_RE.fullmatch(pair) for pair in extras)
                     or len(set([settings["pair"], *extras])) != len(extras) + 1
                     or settings.get("ma_type", "SMA") not in ("SMA", "EMA")):
                 raise ValueError(f"Invalid alert settings for subscriber {chat_id}")
@@ -375,27 +373,28 @@ class AlertBot:
             return "Send /start first to subscribe."
         try:
             if command in ("/pair", "/addpair", "/removepair"):
-                value = normalize_pair(argument)
+                value = core.validate_symbol_for(self.config.provider, argument, settings["granularity"])
                 pairs = subscribed_pairs(settings)
                 if command == "/pair":
                     pairs = [value, *(pair for pair in pairs[1:] if pair != value)]
                 elif command == "/addpair":
                     if value in pairs:
-                        return "Pair already subscribed.\n" + describe(settings)
+                        return "Symbol already subscribed.\n" + describe(settings)
                     if len(pairs) >= MAX_PAIRS:
-                        return f"You can subscribe to at most {MAX_PAIRS} pairs."
+                        return f"You can subscribe to at most {MAX_PAIRS} symbols."
                     pairs.append(value)
                 else:
                     if value not in pairs:
-                        return "Pair is not subscribed."
+                        return "Symbol is not subscribed."
                     if len(pairs) == 1:
-                        return "Keep at least one pair; use /pair to replace it."
+                        return "Keep at least one symbol; use /pair to replace it."
                     pairs.remove(value)
                 self.subscribers.update(chat_id, pair=pairs[0], extra_pairs=pairs[1:])
                 settings["pair"], settings["extra_pairs"] = pairs[0], pairs[1:]
             elif command == "/timeframe":
                 value = normalize_granularity(argument)
-                core.validate_granularity_for(self.config.provider, value)
+                for symbol in subscribed_pairs(settings):
+                    core.validate_symbol_for(self.config.provider, symbol, value)
                 self.subscribers.update(chat_id, granularity=value)
                 settings["granularity"] = value
             elif command == "/ma":

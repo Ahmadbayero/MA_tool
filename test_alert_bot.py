@@ -93,34 +93,43 @@ class AlertBotTests(unittest.TestCase):
         self.assertEqual(self.bot.subscribers.snapshot()["111"]["pair"], "GBP_USD")
         self.command("111", "/timeframe h1")
         self.assertEqual(self.bot.subscribers.snapshot()["111"]["granularity"], "H1")
-        self.command("111", "/pair nope")
+        self.command("111", "/pair invalid/symbol")
         self.assertIn("Could not update", self.telegram.sent[-1][1])
         self.assertEqual(self.bot.subscribers.snapshot()["111"]["pair"], "GBP_USD")
 
     def test_add_remove_pairs_and_limit_persist(self):
         self.command("111", "/start")
-        for pair in ("GBP/USD", "BTC_USD", "XAU_USD"):
-            self.command("111", f"/addpair {pair}")
+        for symbol in ("GBP/USD", "BTC_USD", "aapl", "^gspc", "BRK-B"):
+            self.command("111", f"/addpair {symbol}")
         settings = self.bot.subscribers.snapshot()["111"]
-        self.assertEqual(settings["extra_pairs"], ["GBP_USD", "BTC_USD", "XAU_USD"])
+        self.assertEqual(settings["extra_pairs"], ["GBP_USD", "BTC_USD", "AAPL", "^GSPC", "BRK-B"])
         self.assertEqual(bot.Subscribers(self.bot.config.subscribers_file).snapshot()["111"]["extra_pairs"],
-                         ["GBP_USD", "BTC_USD", "XAU_USD"])
+                         ["GBP_USD", "BTC_USD", "AAPL", "^GSPC", "BRK-B"])
         self.command("111", "/addpair USD_JPY")
-        self.assertIn("4", self.telegram.sent[-1][1])
-        self.command("111", "/addpair gbp_usd")
+        self.assertIn("6", self.telegram.sent[-1][1])
+        self.command("111", "/addpair aapl")
         self.assertIn("already", self.telegram.sent[-1][1])
-        self.command("111", "/pair BTC_USD")
+        self.command("111", "/pair AAPL")
         settings = self.bot.subscribers.snapshot()["111"]
         self.assertEqual((settings["pair"], settings["extra_pairs"]),
-                         ("BTC_USD", ["GBP_USD", "XAU_USD"]))
-        self.command("111", "/removepair BTC_USD")
+                         ("AAPL", ["GBP_USD", "BTC_USD", "^GSPC", "BRK-B"]))
+        for symbol in ("AAPL", "BTC_USD", "^GSPC", "BRK-B"):
+            self.command("111", f"/removepair {symbol}")
         self.assertEqual(self.bot.subscribers.snapshot()["111"]["pair"], "GBP_USD")
-        self.command("111", "/removepair XAU_USD")
         self.command("111", "/removepair GBP_USD")
         self.assertIn("at least one", self.telegram.sent[-1][1])
         self.assertEqual(self.bot.subscribers.snapshot()["111"]["pair"], "GBP_USD")
         reloaded = bot.Subscribers(self.bot.config.subscribers_file)
         self.assertEqual(reloaded.snapshot()["111"]["extra_pairs"], [])
+
+    def test_stock_and_index_allow_biquote_h4(self):
+        self.command("111", "/start")
+        self.command("111", "/timeframe H4")
+        self.command("111", "/addpair ^GSPC")
+        self.assertEqual(self.bot.subscribers.snapshot()["111"]["extra_pairs"], ["^GSPC"])
+        self.command("111", "/status")
+        self.assertIn("^GSPC", self.telegram.sent[-1][1])
+        self.assertIn("H4", self.telegram.sent[-1][1])
 
     def test_existing_subscriber_defaults_to_sma_and_can_switch_ma(self):
         self.bot.config.subscribers_file.write_text(
@@ -333,6 +342,18 @@ class AlertBotTests(unittest.TestCase):
         self.assertIn(bot.checkpoint_key("EUR_USD", "M5", 2, 3), state)
         self.assertIn(bot.checkpoint_key("GBP_USD", "M5", 2, 3), state)
 
+    def test_scan_all_six_symbols(self):
+        self.command("111", "/start")
+        for symbol in ("GBP_USD", "AAPL", "^GSPC", "BRK-B", "BTC-USD"):
+            self.command("111", f"/addpair {symbol}")
+        self.telegram.sent.clear()
+        with patch.object(core, "fetch_candles", return_value=candles([10, 10, 9, 9, 11])) as fetch:
+            summary = self.bot.scan_once(now=datetime(2026, 1, 1, 0, 20, tzinfo=timezone.utc))
+        self.assertIn("6 setting(s)", summary)
+        self.assertEqual(fetch.call_count, 6)
+        self.assertEqual(len(self.telegram.sent), 6)
+        self.assertTrue(any("^GSPC" in text for _, text in self.telegram.sent))
+
     def test_scan_groups_pairs_and_ma_type_separately(self):
         self.command("111", "/start")
         self.command("111", "/addpair GBP_USD")
@@ -428,6 +449,12 @@ class AlertBotTests(unittest.TestCase):
         bot2.handle_update(self.update("111", "/periods 9 999"))
         self.assertIn("BIQUOTE", telegram2.sent[-1][1])
         self.assertEqual(bot2.subscribers.snapshot()["111"]["slow"], 3)
+
+    def test_stock_default_can_use_biquote_h4(self):
+        with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "t", "PROVIDER": "BIQUOTE",
+                                     "PAIR": "aapl", "GRANULARITY": "H4"}, clear=True):
+            config = bot.BotConfig.from_env()
+        self.assertEqual((config.default_pair, config.default_granularity), ("AAPL", "H4"))
 
     def test_timeframe_command_respects_provider(self):
         bot2, telegram2 = self.make_bot(provider="YAHOO",

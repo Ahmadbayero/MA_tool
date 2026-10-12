@@ -87,6 +87,52 @@ class CrossoverTests(unittest.TestCase):
         self.assertIn("interval=5m", url)
         self.assertIn(bot.YAHOO_HEADERS["User-Agent"], request.call_args.kwargs["headers"].values())
 
+    def test_biquote_routes_stock_index_and_crypto_to_biquote(self):
+        settings = self.settings(Path("unused"), provider="BIQUOTE")
+        with patch.object(bot, "fetch_candles_biquote", return_value=self.candles([1, 2, 3])) as fetch, \
+                patch.object(bot, "fetch_candles_yahoo") as yahoo:
+            for symbol in ("AAPL", "US500", "^GSPC", "BTC-USD"):
+                query = settings.__class__(
+                    settings.oanda_token, settings.oanda_account_id, settings.telegram_token,
+                    settings.telegram_chat_id, symbol, "H4", settings.fast,
+                    settings.slow, settings.poll_seconds, settings.state_file, settings.provider)
+                bot.fetch_candles(query)
+                self.assertEqual(fetch.call_args.args[0].pair, symbol)
+            self.assertEqual(fetch.call_count, 4)
+            yahoo.assert_not_called()
+
+    def test_oanda_non_forex_still_uses_yahoo(self):
+        settings = self.settings(Path("unused"), provider="OANDA")
+        query = settings.__class__(settings.oanda_token, settings.oanda_account_id,
+                                   settings.telegram_token, settings.telegram_chat_id, "AAPL", "M5",
+                                   settings.fast, settings.slow, settings.poll_seconds,
+                                   settings.state_file, settings.provider)
+        with patch.object(bot, "fetch_candles_yahoo", return_value=self.candles([1, 2, 3])) as fetch:
+            bot.fetch_candles(query)
+        self.assertEqual(fetch.call_args.args[:2], ("AAPL", "M5"))
+
+    def test_biquote_uses_biquote_symbol_aliases(self):
+        settings = self.settings(Path("unused"), provider="BIQUOTE")
+        with patch.object(bot, "request_json", return_value={"bars": []}) as request:
+            for symbol, expected in (("EUR_USD", "EURUSD"), ("AAPL", "AAPL"),
+                                     ("^GSPC", "US500"), ("BTC-USD", "BTCUSD")):
+                query = settings.__class__(
+                    settings.oanda_token, settings.oanda_account_id, settings.telegram_token,
+                    settings.telegram_chat_id, symbol, settings.granularity, settings.fast,
+                    settings.slow, settings.poll_seconds, settings.state_file, settings.provider)
+                with self.assertRaisesRegex(RuntimeError, "no candles"):
+                    bot.fetch_candles(query)
+                self.assertIn(f"/api/{expected}/ohlc", request.call_args.args[0])
+
+    def test_yahoo_requests_native_symbol_safely(self):
+        payload = {"chart": {"result": [{"timestamp": [], "indicators": {"quote": [{"close": []}]}}],
+                             "error": None}}
+        with patch.object(bot, "request_json", return_value=payload) as request:
+            bot.fetch_candles_yahoo("^GSPC", "M5")
+        self.assertIn("%5EGSPC", request.call_args.args[0])
+        with self.assertRaises(ValueError):
+            bot.normalize_symbol("AAPL?interval=1m")
+
     def test_yahoo_count_trims_to_latest(self):
         settings = self.settings(Path("unused"), provider="YAHOO")
         base = int(datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp())
