@@ -1,0 +1,11 @@
+.env
+.alert_state.json
+.alert_state.json.tmp
+.alert_state_bot.json
+.alert_state_bot.json.tmp
+subscribers.json
+subscribers.json.tmp
+__pycache__/
+*.pyc
+
+.venv/
