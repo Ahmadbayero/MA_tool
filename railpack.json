@@ -1,0 +1,6 @@
+{
+  "deploy": {
+    "startCommand": "python -u alert_bot.py",
+    "restartPolicyType": "ON_FAILURE"
+  }
+}
